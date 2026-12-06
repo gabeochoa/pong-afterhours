@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <string>
@@ -10,9 +11,12 @@
 #include "afterhours/src/crash_handler.h"
 #include "afterhours/src/drawing_helpers.h"
 #include "afterhours/src/font_helper.h"
+#include "afterhours/src/frame_rate_stats.h"
 #include "afterhours/src/graphics.h"
+#include "afterhours/src/plugin.h"
 #include "afterhours/src/plugins/audio_helpers.h"
 #include "afterhours/src/plugins/input_system.h"
+#include "afterhours/src/plugins/present.h"
 #include "afterhours/src/plugins/window_manager.h"
 #include "afterhours/src/random_engine.h"
 
@@ -31,13 +35,6 @@ constexpr Vector2Type kCenter{GAME_W / 2.f, GAME_H / 2.f};
 constexpr char FONT_PATH[] =
     "resources/fonts/AtkinsonHyperlegible-Regular.ttf";
 
-// raylib's palette, spelled out so the headless (none) build has it too.
-constexpr ColorType kRayWhite{245, 245, 245, 255};
-constexpr ColorType kDarkGray{80, 80, 80, 255};
-constexpr ColorType kYellow{253, 249, 0, 255};
-constexpr ColorType kGreen{0, 228, 48, 255};
-constexpr ColorType kBlack{0, 0, 0, 255};
-
 struct GameState : BaseComponent {
   int left = 0;
   int right = 0;
@@ -45,11 +42,13 @@ struct GameState : BaseComponent {
   bool paused = true;
 };
 
-// The custom font, or raylib's default font when it fails to load.
+// The custom font, or afterhours's bundled default font when it fails to load.
 static Font game_font{};
 
 static SoundType hit_sound{};
 static SoundType score_sound{};
+static FrameRateStats fps_stats(0.25f);
+static float current_fps = 0.f;
 
 struct RenderScore : System<GameState> {
   virtual void for_each_with(const Entity &, const GameState &state,
@@ -58,34 +57,38 @@ struct RenderScore : System<GameState> {
         game_font,
         (std::to_string(state.left) + " : " + std::to_string(state.right))
             .c_str(),
-        GAME_W / 2, 10, 30, kRayWhite);
+        GAME_W / 2, 10, 30, colors::RAYWHITE);
     if (state.game_over) {
       draw_text_centered(
           game_font,
           ((state.left > state.right ? "P1" : "P2") +
            std::string(" WINS - R to play again"))
               .c_str(),
-          GAME_W / 2, GAME_H / 2 - 40, 30, kRayWhite);
+          GAME_W / 2, GAME_H / 2 - 40, 30, colors::RAYWHITE);
     }
   }
 };
 
 enum class InputAction { P1Up, P1Down, P2Up, P2Down, Launch };
 
-std::map<int, input::ValidInputs> get_mapping() {
-  using pad = input::gamepad;
+std::map<InputAction, input::ValidInputs> get_mapping() {
   const auto stick = [](int dir) {
-    return input::GamepadAxisWithDir{.axis = pad::AXIS_LEFT_Y, .dir = dir};
+    return input::GamepadAxisWithDir{
+        .axis = static_cast<input::GamepadAxis>(gamepad_axes::LEFT_Y),
+        .dir = dir};
   };
-  const auto id = [](InputAction a) { return static_cast<int>(a); };
   return {
-      {id(InputAction::P1Up), {keys::UP, stick(-1), pad::LEFT_FACE_UP}},
-      {id(InputAction::P1Down), {keys::DOWN, stick(1), pad::LEFT_FACE_DOWN}},
-      {id(InputAction::P2Up), {keys::W, stick(-1), pad::LEFT_FACE_UP}},
-      {id(InputAction::P2Down), {keys::S, stick(1), pad::LEFT_FACE_DOWN}},
-      {id(InputAction::Launch),
-       {keys::SPACE, pad::RIGHT_FACE_UP, pad::RIGHT_FACE_DOWN,
-        pad::RIGHT_FACE_LEFT, pad::RIGHT_FACE_RIGHT}},
+      {InputAction::P1Up,
+       {keys::UP, stick(-1), gamepad_buttons::LEFT_FACE_UP}},
+      {InputAction::P1Down,
+       {keys::DOWN, stick(1), gamepad_buttons::LEFT_FACE_DOWN}},
+      {InputAction::P2Up, {keys::W, stick(-1), gamepad_buttons::LEFT_FACE_UP}},
+      {InputAction::P2Down,
+       {keys::S, stick(1), gamepad_buttons::LEFT_FACE_DOWN}},
+      {InputAction::Launch,
+       {keys::SPACE, gamepad_buttons::RIGHT_FACE_UP,
+        gamepad_buttons::RIGHT_FACE_DOWN, gamepad_buttons::RIGHT_FACE_LEFT,
+        gamepad_buttons::RIGHT_FACE_RIGHT}},
   };
 }
 
@@ -120,24 +123,12 @@ struct PlayerID : BaseComponent {
 struct Ball : BaseComponent {};
 
 struct ImpulseBall : System<HasVelocity, Ball> {
-  input::PossibleInputCollector inpc;
-
-  void once(const float) override {
-    inpc = input::get_input_collector();
-  }
-
   // Any player may serve: there is no serve ownership in pong, so Launch
   // deliberately ignores the action's player id (unlike ImpulsePaddle).
   virtual void for_each_with(Entity &, HasVelocity &vel, Ball &,
                              const float) override {
-    if (!inpc.has_value())
-      return;
-    const bool space = std::ranges::any_of(inpc.inputs_pressed(), [](auto &a) {
-      return a.action == static_cast<int>(InputAction::Launch);
-    });
-
-    if (space && std::abs(vel.vel.x) < 1e-6f &&
-        std::abs(vel.vel.y) < 1e-6f) {
+    if (input::is_pressed(InputAction::Launch) &&
+        std::abs(vel.vel.x) < 1e-6f && std::abs(vel.vel.y) < 1e-6f) {
       float angle =
           (float)RandomEngine::get().get_int(-35, 35) * (3.14159265f / 180.f);
       float dir = RandomEngine::get().get_bool() ? 1.f : -1.f;
@@ -174,7 +165,7 @@ struct MoveBall : System<Transform, HasVelocity, Ball> {
 
     if (p.x + transform.size.x < 0 || p.x > GAME_W) {
       afterhours::PlaySound(score_sound);
-      GameState &state = *EntityHelper::get_singleton_cmp<GameState>();
+      GameState &state = get_singleton<GameState>();
       if (p.x + transform.size.x < 0)
         state.right++;
       else
@@ -191,13 +182,10 @@ struct MoveBall : System<Transform, HasVelocity, Ball> {
 struct ImpulsePaddle : System<HasVelocity, PlayerID> {
   input::PossibleInputCollector inpc;
 
-  void once(const float) override {
-    inpc = input::get_input_collector();
-  }
+  void once(const float) override { inpc = input::get_input_collector(); }
 
   virtual void for_each_with(Entity &, HasVelocity &vel, PlayerID &playerID,
                              const float) override {
-
     if (!inpc.has_value()) {
       vel.vel.y = 0.f;
       return;
@@ -238,7 +226,7 @@ struct Collide : System<Transform, HasVelocity, Ball> {
   virtual void for_each_with(Entity &, Transform &transform,
                              HasVelocity &hasVel, Ball &,
                              const float) override {
-    const auto swept = rect::bounds(transform.rect(), transform.prev_rect());
+    const auto swept = rect::bounding(transform.rect(), transform.prev_rect());
 
     for (auto &ref : colliders) {
       Entity &other_e = ref.get();
@@ -286,12 +274,12 @@ void make_paddle(input::GamepadID id) {
   auto &entity = EntityHelper::createEntity();
 
   Vector2Type position = {.x = id == 0 ? 150.f : (float)GAME_W - 180.f,
-                     .y = (float)GAME_H / 2.f};
+                          .y = (float)GAME_H / 2.f};
 
   entity.addComponent<PlayerID>(id);
   entity.addComponent<Transform>(position, Vector2Type{30.f, 150.f});
   entity.addComponent<HasVelocity>();
-  entity.addComponent<HasColor>(kRayWhite);
+  entity.addComponent<HasColor>(colors::RAYWHITE);
 }
 
 Entity &make_ball() {
@@ -299,7 +287,7 @@ Entity &make_ball() {
 
   entity.addComponent<Transform>(kCenter, Vector2Type{30.f, 30.f});
   entity.addComponent<HasVelocity>();
-  entity.addComponent<HasColor>(kYellow);
+  entity.addComponent<HasColor>(colors::YELLOW);
   entity.addComponent<Ball>();
   return entity;
 }
@@ -309,112 +297,137 @@ Entity &make_ball() {
 
 int main(int argc, char *argv[]) {
   crash::install_handler();
-  SystemManager systems;
-  GameState *state = nullptr;
-  Entity *ball = nullptr;
 
-  graphics::RunConfig cfg;
-  cfg.width = cfg.canvas_width = GAME_W;
-  cfg.height = cfg.canvas_height = GAME_H;
-  cfg.title = "pong-afterhours";
-  cfg.target_fps = 200;
-  cfg.flags = graphics::FLAG_WINDOW_RESIZABLE | graphics::FLAG_VSYNC_HINT |
-              graphics::FLAG_WINDOW_HIGHDPI;
-
-  cfg.init = [&] {
-    graphics::set_exit_key(0);
-    afterhours::InitAudioDevice();
-    hit_sound = synth::beep(330.f, 0.09f);
-    score_sound = synth::beep(660.f, 0.16f);
-
-    game_font = load_font_from_file(FONT_PATH, 32);
-    if (!font_is_usable(game_font))
-      game_font = get_default_font();
-
-    auto &singletons = EntityHelper::createEntity();
-    input::add_singleton_components(singletons, get_mapping());
-    window_manager::add_singleton_components(singletons, cfg.target_fps);
-    state = &singletons.addComponent<GameState>();
-    EntityHelper::registerSingleton<GameState>(singletons);
-
-    make_paddle(0);
-    make_paddle(1);
-    ball = &make_ball();
-
-    // Entities are created in a temp array; tick() normally merges them, but
-    // the game starts paused (no tick yet) while render already needs them.
-    EntityHelper::merge_entity_arrays();
-
-    window_manager::enforce_singletons(systems);
-    input::enforce_singletons(systems);
-
-    // External plugins first: gameplay systems read this frame's input.
-    input::register_update_systems(systems);
-    window_manager::register_update_systems(systems);
-
-    systems.register_update_system(std::make_unique<ImpulseBall>());
-    systems.register_update_system(std::make_unique<ImpulsePaddle>());
-    systems.register_update_system(std::make_unique<MovePaddle>());
-    systems.register_update_system(std::make_unique<MoveBall>());
-    systems.register_update_system(std::make_unique<Collide>());
-
-    systems.register_render_system(
-        [](float) { graphics::clear_background(kDarkGray); });
-    systems.register_render_system(std::make_unique<RenderScore>());
-    systems.register_render_system(std::make_unique<RenderEntities>());
-    systems.register_render_system(
-        std::make_unique<input::RenderConnectedGamepads>());
-    systems.register_render_system([](float) {
-      const std::string fps = std::to_string((int)graphics::get_fps()) + " FPS";
-      draw_text_right_aligned(game_font, fps.c_str(), GAME_W - 10, 0, 20,
-                              kGreen);
-    });
-    // Last, so the menu sits on top of the ball.
-    systems.register_render_system([&](float) {
-      if (!state->paused)
-        return;
-      const char *text = state->left == 0 && state->right == 0
-                             ? "PONG - P to play"
-                             : "PAUSED - P to resume";
-      const float w = measure_text(game_font, text, 30, 1.f).x;
-      draw_text_with_shadow(game_font, text, GAME_W / 2.f - w * 0.5f,
-                            GAME_H / 2.f - 20, 30, kRayWhite, kBlack);
-    });
-  };
-
-  cfg.frame = [&] {
-    const float dt =
-        cfg.step_dt(std::min(graphics::get_frame_time(), 1.f / 30.f));
-    // platform_input reads injected input under --e2e, the keyboard otherwise.
-    if (testing::platform_input::is_key_pressed(keys::R)) {
-      state->left = state->right = 0;
-      state->game_over = false;
-      state->paused = false;
-      ball->get<Transform>().update(kCenter);
-      ball->get<HasVelocity>().vel = {0, 0};
-    }
-    if ((testing::platform_input::is_key_pressed(keys::P) ||
-         testing::platform_input::is_key_pressed(keys::ESCAPE)) &&
-        !state->game_over)
-      state->paused = !state->paused;
-    if (!state->paused && !state->game_over)
-      systems.tick_all(EntityHelper::get_entities_for_mod(), dt);
-    systems.render_all(dt);
-  };
-
-  cfg.cleanup = [&] {
-    afterhours::UnloadSound(hit_sound);
-    afterhours::UnloadSound(score_sound);
-    afterhours::CloseAudioDevice();
-  };
-
-  auto e2e = testing::E2EApp::attach(cfg, argc, argv,
-                                     pong_e2e::register_pong_commands,
-                                     "tests/e2e/screenshots");
+  auto e2e = testing::E2EApp::create(
+      argc, argv, pong_e2e::register_pong_commands, "tests/e2e/screenshots");
+  if (testing::should_run_e2e(argc, argv) && !e2e)
+    return 1;
   // Seeded so the serve angles, and so the rally scripts, repeat exactly.
   if (e2e)
     e2e->set_seed(0xE2E);
-  if (!graphics::run(cfg))
+
+  graphics::Config cfg;
+  cfg.display =
+      e2e ? e2e->args.display_mode() : graphics::DisplayMode::Windowed;
+  cfg.width = GAME_W;
+  cfg.height = GAME_H;
+  cfg.title = "pong-afterhours";
+  cfg.target_fps = 200;
+  cfg.config_flags = graphics::FLAG_VSYNC_HINT;
+  cfg.hidpi = true;
+  cfg.audio = true;
+
+  if (!graphics::init(cfg))
     return 1;
-  return e2e ? e2e->exit_code : 0;
+  if (!graphics::is_headless())
+    graphics::set_exit_key(0);
+
+  hit_sound = synth::beep(330.f, 0.09f);
+  score_sound = synth::beep(660.f, 0.16f);
+
+  game_font = load_font_at_display_size(FONT_PATH, 32);
+  if (!font_is_usable(game_font))
+    game_font = get_default_font();
+
+  SystemManager systems;
+  PluginContext ctx(systems);
+  ctx.use(InputPlugin::from_enum(get_mapping()))
+      .use(WindowManagerPlugin{.target_fps = cfg.target_fps});
+  GameState &state = ctx.ensure_singleton<GameState>();
+
+  make_paddle(0);
+  make_paddle(1);
+  Entity &ball = make_ball();
+  EntityHelper::merge_entity_arrays();
+
+  systems.register_system(Stage::Update, std::make_unique<ImpulseBall>(),
+                          "gameplay");
+  systems.register_system(Stage::Update, std::make_unique<ImpulsePaddle>(),
+                          "gameplay");
+  systems.register_system(Stage::Update, std::make_unique<MovePaddle>(),
+                          "gameplay");
+  systems.register_system(Stage::Update, std::make_unique<MoveBall>(),
+                          "gameplay");
+  systems.register_system(Stage::Update, std::make_unique<Collide>(),
+                          "gameplay");
+
+  systems.register_system(
+      Stage::PreRender,
+      [](float) { graphics::clear_background(colors::DARKGRAY); });
+  systems.register_system(Stage::Render, std::make_unique<RenderScore>());
+  systems.register_system(Stage::Render, std::make_unique<RenderEntities>());
+  systems.register_system(
+      Stage::Render, std::make_unique<input::RenderConnectedGamepads>());
+  systems.register_system(Stage::OverlayRender, [](float) {
+    const std::string fps =
+        std::to_string(static_cast<int>(current_fps)) + " FPS";
+    draw_text_right_aligned(game_font, fps.c_str(), GAME_W - 10, 0, 20,
+                            colors::GREEN);
+  });
+  systems.register_system(Stage::OverlayRender, [&](float) {
+    if (!state.paused)
+      return;
+    const char *text = state.left == 0 && state.right == 0
+                           ? "PONG - P to play"
+                           : "PAUSED - P to resume";
+    const float w = measure_text(game_font, text, 30, 1.f).x;
+    draw_text_with_shadow(game_font, text, GAME_W / 2.f - w * 0.5f,
+                          GAME_H / 2.f - 20, 30, colors::RAYWHITE,
+                          colors::BLACK);
+  });
+
+  auto last_frame = std::chrono::steady_clock::now();
+  while ((graphics::is_headless() || !graphics::window_should_close()) &&
+         (!e2e || !e2e->finished())) {
+    const auto now = std::chrono::steady_clock::now();
+    const float wall_dt =
+        std::chrono::duration<float>(now - last_frame).count();
+    last_frame = now;
+    if (fps_stats.add(wall_dt))
+      current_fps = fps_stats.fps();
+    else if (!fps_stats.ready() && wall_dt > 0.f)
+      current_fps = 1.f / wall_dt;
+
+    const float dt =
+        e2e ? (1.f / 60.f) : std::min(graphics::get_delta_time(), 1.f / 30.f);
+
+    if (e2e)
+      e2e->tick(dt);
+
+    if (graphics::is_key_pressed(keys::R)) {
+      state.left = state.right = 0;
+      state.game_over = false;
+      state.paused = false;
+      ball.get<Transform>().update(kCenter);
+      ball.get<HasVelocity>().vel = {0, 0};
+    }
+    if ((graphics::is_key_pressed(keys::P) ||
+         graphics::is_key_pressed(keys::ESCAPE)) &&
+        !state.game_over)
+      state.paused = !state.paused;
+
+    systems.set_group_enabled("gameplay", !state.paused && !state.game_over);
+    systems.tick_all(EntityHelper::get_entities_for_mod(), dt);
+    EntityHelper::cleanup();
+
+    graphics::begin_frame();
+    systems.render_all(dt);
+    graphics::end_frame();
+
+    if (e2e)
+      e2e->post_render(graphics::get_render_texture());
+
+    if (!graphics::is_headless()) {
+      graphics::begin_drawing();
+      graphics::clear_background(colors::BLACK);
+      present_render_texture();
+      graphics::end_drawing();
+    }
+  }
+
+  afterhours::UnloadSound(hit_sound);
+  afterhours::UnloadSound(score_sound);
+  const int exit_code = e2e ? e2e->finish() : 0;
+  graphics::shutdown();
+  return exit_code;
 }
